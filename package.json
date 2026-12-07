@@ -6,6 +6,7 @@
     "dev:api": "pnpm --filter @workspace/api-server run dev",
     "dev:web": "pnpm --filter @workspace/nursery-showcase run dev",
     "db:push": "pnpm --filter @workspace/db run push",
+    "start": "node railway-server.mjs",
     "build": "pnpm run typecheck && pnpm -r --if-present run build",
     "typecheck:libs": "tsc --build",
     "typecheck": "pnpm run typecheck:libs && pnpm -r --filter \"./artifacts/**\" --filter \"./scripts\" --if-present run typecheck",
@@ -16,6 +17,7 @@
     "node": ">=22.x"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1185.0",
     "cors": "^2",
     "express": "^5",
     "pg": "^8.20.0"

@@ -2,8 +2,83 @@ import express from "express";
 import cors from "cors";
 import pg from "pg";
 import crypto from "crypto";
+import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 
 const { Pool } = pg;
+
+function getBucketConfig() {
+  const bucket = process.env.BUCKET || process.env.S3_BUCKET;
+  const endpoint = process.env.ENDPOINT || process.env.S3_ENDPOINT || process.env.AWS_ENDPOINT_URL_S3;
+  const accessKeyId = process.env.ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID;
+  const secretAccessKey = process.env.SECRET_ACCESS_KEY || process.env.AWS_SECRET_ACCESS_KEY;
+  const hasPartialConfig = Boolean(bucket || endpoint || accessKeyId || secretAccessKey);
+
+  if (!hasPartialConfig) {
+    if (process.env.RAILWAY_PROJECT_ID || process.env.RAILWAY_ENVIRONMENT_ID) {
+      throw new Error("Railway Bucket variables are not available to this service");
+    }
+    return null;
+  }
+
+  if (!bucket || !endpoint || !accessKeyId || !secretAccessKey) {
+    throw new Error("Incomplete Railway Bucket configuration; check BUCKET, ENDPOINT, ACCESS_KEY_ID, and SECRET_ACCESS_KEY");
+  }
+
+  return { bucket, endpoint, accessKeyId, secretAccessKey, region: process.env.REGION || process.env.AWS_REGION || "auto" };
+}
+
+let cachedBucketClient;
+function getBucketClient() {
+  const config = getBucketConfig();
+  if (!config) return null;
+  const fingerprint = `${config.bucket}\n${config.endpoint}\n${config.accessKeyId}\n${config.region}`;
+  if (!cachedBucketClient || cachedBucketClient.fingerprint !== fingerprint) {
+    cachedBucketClient = {
+      fingerprint,
+      bucket: config.bucket,
+      client: new S3Client({
+        endpoint: config.endpoint,
+        region: config.region,
+        credentials: { accessKeyId: config.accessKeyId, secretAccessKey: config.secretAccessKey },
+        forcePathStyle: false,
+      }),
+    };
+  }
+  return cachedBucketClient;
+}
+
+function imageObjectKey(id, mimeType) {
+  const extension = (mimeType.split("/")[1] || "bin").split("+")[0].replace(/[^a-z0-9]/gi, "") || "bin";
+  return `images/${id}.${extension}`;
+}
+
+async function putImageObject(id, buffer, mimeType) {
+  const storage = getBucketClient();
+  if (!storage) return null;
+  const key = imageObjectKey(id, mimeType);
+  await storage.client.send(new PutObjectCommand({
+    Bucket: storage.bucket,
+    Key: key,
+    Body: buffer,
+    ContentType: mimeType,
+    CacheControl: "public, max-age=31536000, immutable",
+  }));
+  return key;
+}
+
+async function getImageObject(key) {
+  const storage = getBucketClient();
+  if (!storage) return null;
+  const result = await storage.client.send(new GetObjectCommand({ Bucket: storage.bucket, Key: key }));
+  if (!result.Body) throw new Error("Railway Bucket returned an empty object");
+  return Buffer.from(await result.Body.transformToByteArray());
+}
+
+async function deleteImageObject(key) {
+  const storage = getBucketClient();
+  if (!storage) return;
+  await storage.client.send(new DeleteObjectCommand({ Bucket: storage.bucket, Key: key }));
+}
 
 const DB_URL = process.env.NEON_DATABASE_URL || process.env.DATABASE_URL;
 if (!DB_URL) throw new Error("NEON_DATABASE_URL or DATABASE_URL must be set");
@@ -45,6 +120,7 @@ const dbReady = pool.connect().then(async (client) => {
         id TEXT PRIMARY KEY,
         data TEXT NOT NULL DEFAULT '',
         data_bytes BYTEA,
+        object_key TEXT,
         mime_type TEXT NOT NULL DEFAULT 'image/jpeg',
         created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
       );
@@ -75,6 +151,7 @@ const dbReady = pool.connect().then(async (client) => {
     await client.query(`ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS driver_name TEXT NOT NULL DEFAULT ''`);
     await client.query(`ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS items JSONB NOT NULL DEFAULT '[]'`);
     await client.query(`ALTER TABLE images ADD COLUMN IF NOT EXISTS data_bytes BYTEA`);
+    await client.query(`ALTER TABLE images ADD COLUMN IF NOT EXISTS object_key TEXT`);
     await client.query(`ALTER TABLE images ADD COLUMN IF NOT EXISTS sha256 TEXT`);
     await client.query(`ALTER TABLE images ADD COLUMN IF NOT EXISTS size_bytes INTEGER`);
     await client.query(`CREATE INDEX IF NOT EXISTS images_sha256_idx ON images (sha256)`);
@@ -1347,6 +1424,7 @@ app.delete("/api/export-invoices/:id", async (req, res) => {
 /* ── Images ─────────────────────────────────────────────── */
 
 async function saveImageRecord(buffer, mimeType) {
+  await dbReady;
   if (!mimeType.startsWith("image/")) throw new Error("Only image files are allowed");
   if (buffer.length === 0 || buffer.length > 3 * 1024 * 1024) {
     throw new Error("Image must be between 1 byte and 3MB");
@@ -1354,13 +1432,18 @@ async function saveImageRecord(buffer, mimeType) {
 
   const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
   const existing = await pool.query(
-    `SELECT id, mime_type, size_bytes FROM images
-     WHERE sha256 = $1 AND data_bytes IS NOT NULL
+    `SELECT id, mime_type, size_bytes, object_key FROM images
+     WHERE sha256 = $1 AND (data_bytes IS NOT NULL OR object_key IS NOT NULL)
      ORDER BY created_at ASC LIMIT 1`,
     [sha256],
   );
   if (existing.rows.length > 0) {
     const row = existing.rows[0];
+    let objectKey = row.object_key;
+    if (!objectKey) {
+      objectKey = await putImageObject(row.id, buffer, row.mime_type || mimeType);
+      if (objectKey) await pool.query(`UPDATE images SET object_key = $2 WHERE id = $1`, [row.id, objectKey]);
+    }
     return {
       id: row.id,
       url: `/api/images/${encodeURIComponent(row.id)}`,
@@ -1371,15 +1454,17 @@ async function saveImageRecord(buffer, mimeType) {
   }
 
   const id = `img-${sha256.slice(0, 24)}`;
+  const objectKey = await putImageObject(id, buffer, mimeType);
   await pool.query(
-    `INSERT INTO images (id, data, data_bytes, mime_type, sha256, size_bytes)
-     VALUES ($1, '', $2, $3, $4, $5)
+    `INSERT INTO images (id, data, data_bytes, object_key, mime_type, sha256, size_bytes)
+     VALUES ($1, '', $2, $3, $4, $5, $6)
      ON CONFLICT (id) DO UPDATE SET
        data_bytes = EXCLUDED.data_bytes,
+       object_key = COALESCE(EXCLUDED.object_key, images.object_key),
        mime_type = EXCLUDED.mime_type,
        sha256 = EXCLUDED.sha256,
        size_bytes = EXCLUDED.size_bytes`,
-    [id, buffer, mimeType, sha256, buffer.length],
+    [id, buffer, objectKey, mimeType, sha256, buffer.length],
   );
   return { id, url: `/api/images/${encodeURIComponent(id)}`, sha256, sizeBytes: buffer.length, mimeType };
 }
@@ -1409,6 +1494,43 @@ async function migrateLegacyImages(limit = 50) {
   const migrated = migratedRows.reduce((total, value) => total + value, 0);
   const remainingResult = await pool.query(
     `SELECT COUNT(*)::int AS count FROM images WHERE data_bytes IS NULL AND data <> ''`,
+  );
+  return { migrated, remaining: Number(remainingResult.rows[0]?.count ?? 0) };
+}
+
+async function migrateImagesToBucket(limit = 50) {
+  const storage = getBucketClient();
+  if (!storage) return { migrated: 0, remaining: 0 };
+
+  const rows = await pool.query(
+    `SELECT id, data, data_bytes, mime_type, sha256, size_bytes FROM images
+     WHERE object_key IS NULL AND (data_bytes IS NOT NULL OR data <> '')
+     ORDER BY created_at ASC LIMIT $1`,
+    [limit],
+  );
+  let migrated = 0;
+  for (const row of rows.rows) {
+    try {
+      const buffer = row.data_bytes?.length ? Buffer.from(row.data_bytes) : Buffer.from(row.data || "", "base64");
+      if (!buffer.length) continue;
+      const mimeType = row.mime_type || "image/jpeg";
+      const key = await putImageObject(row.id, buffer, mimeType);
+      if (!key) continue;
+      const sha256 = row.sha256 || crypto.createHash("sha256").update(buffer).digest("hex");
+      await pool.query(
+        `UPDATE images SET object_key = $2, sha256 = $3, size_bytes = COALESCE(size_bytes, $4)
+         WHERE id = $1 AND object_key IS NULL`,
+        [row.id, key, sha256, buffer.length],
+      );
+      migrated += 1;
+    } catch (error) {
+      console.warn("[images] Railway Bucket migration skipped", row.id, error?.message ?? error);
+    }
+  }
+
+  const remainingResult = await pool.query(
+    `SELECT COUNT(*)::int AS count FROM images
+     WHERE object_key IS NULL AND (data_bytes IS NOT NULL OR data <> '')`,
   );
   return { migrated, remaining: Number(remainingResult.rows[0]?.count ?? 0) };
 }
@@ -1551,13 +1673,32 @@ app.get("/api/images/:id", async (req, res) => {
   try {
     await dbReady;
     const result = await pool.query(
-      `SELECT data, data_bytes, mime_type FROM images WHERE id = $1`,
+      `SELECT data, data_bytes, object_key, mime_type FROM images WHERE id = $1`,
       [id]
     );
     if (result.rows.length === 0) { res.status(404).end(); return; }
-    const { data, data_bytes, mime_type } = result.rows[0];
-    const buf = data_bytes?.length ? data_bytes : (data ? Buffer.from(data, "base64") : null);
+    const { data, data_bytes, object_key, mime_type } = result.rows[0];
+    let buf = null;
+    if (object_key) {
+      try {
+        buf = await getImageObject(object_key);
+      } catch (error) {
+        console.warn("[images] Railway Bucket read failed; trying Neon backup", id, error?.message ?? error);
+      }
+    }
+    if (!buf) buf = data_bytes?.length ? Buffer.from(data_bytes) : (data ? Buffer.from(data, "base64") : null);
     if (!buf?.length) { res.status(404).end(); return; }
+
+    // Keep legacy and rollback compatibility: copy an old Neon image to the
+    // Bucket when it is next requested, but never remove its Neon bytes here.
+    if (!object_key) {
+      try {
+        const key = await putImageObject(id, buf, mime_type || "image/jpeg");
+        if (key) await pool.query(`UPDATE images SET object_key = $2 WHERE id = $1 AND object_key IS NULL`, [id, key]);
+      } catch (error) {
+        console.warn("[images] lazy Railway Bucket copy skipped", id, error?.message ?? error);
+      }
+    }
     res.setHeader("Content-Type", mime_type);
     res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -1572,13 +1713,15 @@ app.post("/api/images/migrate-legacy", async (req, res) => {
   try {
     await dbReady;
     const legacy = await migrateLegacyImages();
+    const bucket = await migrateImagesToBucket();
     const quotations = await migrateEmbeddedQuotationImages();
     const jsonRecords = await migrateEmbeddedJsonTable("qadri_old_quotations");
     res.json({
-      migrated: legacy.migrated + quotations.migrated + jsonRecords,
-      remaining: legacy.remaining + quotations.remaining,
+      migrated: legacy.migrated + bucket.migrated + quotations.migrated + jsonRecords,
+      remaining: legacy.remaining + bucket.remaining + quotations.remaining,
       quotationImagesMigrated: quotations.migrated,
       quotationRecordsMigrated: jsonRecords,
+      bucketImagesMigrated: bucket.migrated,
     });
   } catch (error) {
     res.status(500).json({ error: "Failed to migrate legacy images" });
@@ -1589,6 +1732,8 @@ app.delete("/api/images/:id", async (req, res) => {
   if (!requireSession(req, res)) return;
   const { id } = req.params;
   try {
+    const existing = await pool.query(`SELECT object_key FROM images WHERE id = $1`, [id]);
+    if (existing.rows[0]?.object_key) await deleteImageObject(existing.rows[0].object_key);
     await pool.query(`DELETE FROM images WHERE id = $1`, [id]);
     res.json({ ok: true });
   } catch {
