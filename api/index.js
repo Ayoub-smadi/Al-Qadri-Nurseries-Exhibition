@@ -1664,6 +1664,9 @@ app.post("/api/images", async (req, res) => {
     const stored = await saveImageRecord(Buffer.from(raw, "base64"), mime);
     res.json({ id: stored.id, url: `/api/images/${encodeURIComponent(stored.id)}` });
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const name = error instanceof Error ? error.name : "UnknownError";
+    console.error("[images] save failed", { name, message });
     res.status(500).json({ error: "Failed to save image" });
   }
 });
