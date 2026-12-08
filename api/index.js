@@ -2,7 +2,7 @@ import express from "express";
 import cors from "cors";
 import pg from "pg";
 import crypto from "crypto";
-import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 
 const { Pool } = pg;
 
@@ -1728,6 +1728,70 @@ app.post("/api/images/migrate-legacy", async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({ error: "Failed to migrate legacy images" });
+  }
+});
+
+app.post("/api/images/audit-bucket", async (req, res) => {
+  if (!requireSession(req, res)) return;
+  try {
+    await dbReady;
+    const storage = getBucketClient();
+    if (!storage) {
+      res.status(503).json({ error: "Railway Bucket is not configured" });
+      return;
+    }
+
+    const [contentResult, keyResult] = await Promise.all([
+      pool.query(`
+        SELECT
+          COUNT(*) FILTER (
+            WHERE COALESCE(octet_length(data_bytes), 0) > 0 OR COALESCE(data, '') <> ''
+          )::int AS rows_with_content,
+          COUNT(*) FILTER (
+            WHERE (COALESCE(octet_length(data_bytes), 0) > 0 OR COALESCE(data, '') <> '')
+              AND (object_key IS NULL OR object_key = '')
+          )::int AS content_without_bucket_key
+        FROM images
+      `),
+      pool.query(`SELECT DISTINCT object_key FROM images WHERE object_key IS NOT NULL AND object_key <> ''`),
+    ]);
+
+    const databaseKeys = new Set(keyResult.rows.map((row) => row.object_key));
+    const bucketKeys = new Set();
+    let continuationToken;
+    let pages = 0;
+    do {
+      const page = await storage.client.send(new ListObjectsV2Command({
+        Bucket: storage.bucket,
+        Prefix: "images/",
+        ...(continuationToken ? { ContinuationToken: continuationToken } : {}),
+      }));
+      pages += 1;
+      for (const item of page.Contents ?? []) {
+        if (item.Key && item.Key !== "images/") bucketKeys.add(item.Key);
+      }
+      if (page.IsTruncated && !page.NextContinuationToken) {
+        throw new Error("Bucket listing was truncated without a continuation token");
+      }
+      continuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (continuationToken);
+
+    const missingKeys = [...databaseKeys].filter((key) => !bucketKeys.has(key));
+    const unreferencedKeys = [...bucketKeys].filter((key) => !databaseKeys.has(key));
+    res.json({
+      rowsWithContent: Number(contentResult.rows[0]?.rows_with_content ?? 0),
+      contentWithoutBucketKey: Number(contentResult.rows[0]?.content_without_bucket_key ?? 0),
+      databaseKeys: databaseKeys.size,
+      bucketObjects: bucketKeys.size,
+      matchedObjects: databaseKeys.size - missingKeys.length,
+      missingInBucket: missingKeys.length,
+      unreferencedInBucket: unreferencedKeys.length,
+      pagesListed: pages,
+      missingExamples: missingKeys.slice(0, 10),
+    });
+  } catch (error) {
+    console.error("[images] Railway Bucket audit failed", error?.message ?? error);
+    res.status(500).json({ error: "Railway Bucket audit failed", detail: error?.message ?? "Unknown error" });
   }
 });
 
