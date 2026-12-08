@@ -1430,6 +1430,7 @@ async function saveImageRecord(buffer, mimeType) {
     throw new Error("Image must be between 1 byte and 3MB");
   }
 
+  const bucket = getBucketClient();
   const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
   const existing = await pool.query(
     `SELECT id, mime_type, size_bytes, object_key FROM images
@@ -1442,6 +1443,7 @@ async function saveImageRecord(buffer, mimeType) {
     let objectKey = row.object_key;
     if (!objectKey) {
       objectKey = await putImageObject(row.id, buffer, row.mime_type || mimeType);
+      if (bucket && !objectKey) throw new Error("Railway Bucket is required for image storage");
       if (objectKey) await pool.query(`UPDATE images SET object_key = $2 WHERE id = $1`, [row.id, objectKey]);
     }
     return {
@@ -1455,16 +1457,18 @@ async function saveImageRecord(buffer, mimeType) {
 
   const id = `img-${sha256.slice(0, 24)}`;
   const objectKey = await putImageObject(id, buffer, mimeType);
+  if (bucket && !objectKey) throw new Error("Railway Bucket is required for image storage");
+  const neonBytes = objectKey ? null : buffer;
   await pool.query(
     `INSERT INTO images (id, data, data_bytes, object_key, mime_type, sha256, size_bytes)
      VALUES ($1, '', $2, $3, $4, $5, $6)
      ON CONFLICT (id) DO UPDATE SET
-       data_bytes = EXCLUDED.data_bytes,
+       data_bytes = COALESCE(EXCLUDED.data_bytes, images.data_bytes),
        object_key = COALESCE(EXCLUDED.object_key, images.object_key),
        mime_type = EXCLUDED.mime_type,
        sha256 = EXCLUDED.sha256,
        size_bytes = EXCLUDED.size_bytes`,
-    [id, buffer, objectKey, mimeType, sha256, buffer.length],
+    [id, neonBytes, objectKey, mimeType, sha256, buffer.length],
   );
   return { id, url: `/api/images/${encodeURIComponent(id)}`, sha256, sizeBytes: buffer.length, mimeType };
 }
