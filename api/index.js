@@ -7,10 +7,10 @@ import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } fro
 const { Pool } = pg;
 
 function getBucketConfig() {
-  const bucket = process.env.BUCKET || process.env.S3_BUCKET;
-  const endpoint = process.env.ENDPOINT || process.env.S3_ENDPOINT || process.env.AWS_ENDPOINT_URL_S3;
-  const accessKeyId = process.env.ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID;
-  const secretAccessKey = process.env.SECRET_ACCESS_KEY || process.env.AWS_SECRET_ACCESS_KEY;
+  const bucket = process.env.AWS_S3_BUCKET_NAME || process.env.BUCKET || process.env.S3_BUCKET;
+  const endpoint = process.env.AWS_ENDPOINT_URL || process.env.ENDPOINT || process.env.S3_ENDPOINT || process.env.AWS_ENDPOINT_URL_S3;
+  const accessKeyId = process.env.AWS_ACCESS_KEY_ID || process.env.ACCESS_KEY_ID;
+  const secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY || process.env.SECRET_ACCESS_KEY;
   const hasPartialConfig = Boolean(bucket || endpoint || accessKeyId || secretAccessKey);
 
   if (!hasPartialConfig) {
@@ -21,10 +21,10 @@ function getBucketConfig() {
   }
 
   if (!bucket || !endpoint || !accessKeyId || !secretAccessKey) {
-    throw new Error("Incomplete Railway Bucket configuration; check BUCKET, ENDPOINT, ACCESS_KEY_ID, and SECRET_ACCESS_KEY");
+    throw new Error("Incomplete Railway Bucket configuration; check bucket, endpoint, access key, and secret key variables for the selected client preset");
   }
 
-  return { bucket, endpoint, accessKeyId, secretAccessKey, region: process.env.REGION || process.env.AWS_REGION || "auto" };
+  return { bucket, endpoint, accessKeyId, secretAccessKey, region: process.env.AWS_DEFAULT_REGION || process.env.REGION || process.env.AWS_REGION || "auto" };
 }
 
 let cachedBucketClient;
