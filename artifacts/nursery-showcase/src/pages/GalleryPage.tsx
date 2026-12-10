@@ -6918,7 +6918,7 @@ type QadriOldRec = {
   details: { customerName: string; date: string; quotationNumber: string; [k: string]: string };
   items: { id: string; name: string; [k: string]: unknown }[];
   logoUrl: string; stampUrl: string;
-  discountPct?: number; taxPct?: number;
+  discountPct?: number; discountAmount?: number; taxPct?: number;
   hiddenParts?: Record<string, boolean>;
   tableLabels?: Record<string, string>;
   tableHeaderColor?: string;
@@ -7018,6 +7018,7 @@ function QadriOldRecordsModal({ open, onClose }: { open: boolean; onClose: () =>
         logoUrl: rec.logoUrl,
         stampUrl: rec.stampUrl,
         discountPct: rec.discountPct ?? 0,
+        discountAmount: rec.discountAmount ?? 0,
         taxPct: typeof rec.taxPct === "number" && rec.taxPct > 0 ? rec.taxPct : null,
         hiddenParts: rec.hiddenParts ?? {},
         tableLabels: rec.tableLabels ?? {},

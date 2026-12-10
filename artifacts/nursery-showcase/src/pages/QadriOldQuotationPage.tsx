@@ -150,6 +150,7 @@ export default function QadriOldQuotationPage() {
   const [stampUrl, setStampUrl] = useState<string>(draft?.stampUrl ?? "/stamp-qadri.png");
   const [isPdf, setIsPdf] = useState(false);
   const [discountPct, setDiscountPct] = useState<number>(draft?.discountPct ?? 0);
+  const [discountAmount, setDiscountAmount] = useState<number>(draft?.discountAmount ?? 0);
   const initialTaxPct = Number(draft?.taxPct);
   const [taxPct, setTaxPct] = useState<number | null>(
     Number.isFinite(initialTaxPct) && initialTaxPct > 0 ? initialTaxPct : null
@@ -223,17 +224,17 @@ export default function QadriOldQuotationPage() {
   const saveDraft = useCallback(() => {
     try {
       sessionStorage.setItem(DRAFT_KEY, JSON.stringify({
-        details, items, logoUrl, stampUrl, discountPct, taxPct: hasTax ? safeTaxPct : null, hiddenParts, tableLabels, tableHeaderColor, tableFontFamily, tableFontSize, logoSize, cellPadding, tableBold,
+        details, items, logoUrl, stampUrl, discountPct, discountAmount, taxPct: hasTax ? safeTaxPct : null, hiddenParts, tableLabels, tableHeaderColor, tableFontFamily, tableFontSize, logoSize, cellPadding, tableBold,
       }));
     } catch {}
-  }, [details, items, logoUrl, stampUrl, discountPct, safeTaxPct, hiddenParts, tableLabels, tableHeaderColor, tableFontFamily, tableFontSize, logoSize, cellPadding, tableBold]);
+  }, [details, items, logoUrl, stampUrl, discountPct, discountAmount, safeTaxPct, hiddenParts, tableLabels, tableHeaderColor, tableFontFamily, tableFontSize, logoSize, cellPadding, tableBold]);
   useEffect(() => { saveDraft(); }, [saveDraft]);
 
   const clearDraft = () => {
     sessionStorage.removeItem(DRAFT_KEY);
     setDetails(mkDefault()); setItems([mkItem()]);
     setLogoUrl(""); setStampUrl("/stamp-qadri.png");
-      setDiscountPct(0); setTaxPct(null);
+      setDiscountPct(0); setDiscountAmount(0); setTaxPct(null);
     setCurrentRecordId(null);
     setTableLabels({ ...defaultTableLabels });
     setTableHeaderColor("#1a2744");
@@ -249,7 +250,7 @@ export default function QadriOldQuotationPage() {
     setConvertingToInvoice(true);
     try {
       const subtotal = validItems.reduce((s, it) => s + Number(it.quantity) * Number(it.price), 0);
-      const discountAmt = subtotal * (discountPct / 100);
+      const discountAmt = Math.min(subtotal, subtotal * (discountPct / 100) + discountAmount);
       const invoiceItems: InvoiceItem[] = validItems.map(it => ({
         description: it.name.trim() + (it.description?.trim() ? ` — ${it.description.trim()}` : ''),
         quantity: Number(it.quantity),
@@ -319,6 +320,7 @@ export default function QadriOldQuotationPage() {
           logoUrl: resolvedLogo,
           stampUrl: resolvedStamp,
           discountPct,
+          discountAmount,
           taxPct: hasTax ? safeTaxPct : null,
           hiddenParts,
           tableLabels,
@@ -358,7 +360,9 @@ export default function QadriOldQuotationPage() {
 
   /* ─── Totals ─────────────────────────────────────────── */
   const subtotal = items.reduce((s, i) => s + (i.total || 0), 0);
-  const discountAmt = subtotal * (discountPct / 100);
+  const percentDiscountAmt = subtotal * (discountPct / 100);
+  const cashDiscountAmt = Math.min(discountAmount, Math.max(0, subtotal - percentDiscountAmt));
+  const discountAmt = Math.min(subtotal, percentDiscountAmt + discountAmount);
   const taxAmt = (subtotal - discountAmt) * (safeTaxPct / 100);
   const grandTotal = subtotal - discountAmt + taxAmt;
 
@@ -1296,7 +1300,7 @@ export default function QadriOldQuotationPage() {
           {/* ── Totals ─────────────────────────────────── */}
           {!hiddenParts.grandTotal && (
             <div style={{ margin: "8px 20px 0" }}>
-              {!hiddenParts.subtotalRows && (discountPct > 0 || hasTax) && (
+              {!hiddenParts.subtotalRows && (discountPct > 0 || discountAmount > 0 || hasTax) && (
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "4px 16px", fontSize: 12, color: "#6b7280", fontFamily: "Cairo, Arial, sans-serif" }}>
                   <span style={{ display: "flex", alignItems: "center", gap: 4 }}>
                     {hidePartBtn("subtotalRows", "صفوف الفرعي/الخصم/الضريبة")}
@@ -1314,6 +1318,14 @@ export default function QadriOldQuotationPage() {
                   placeholder="0"
                   style={{ width: 65, border: "1px solid #d1d5db", borderRadius: 6, padding: "3px 8px", fontSize: 12, textAlign: "center", fontFamily: "Cairo, Arial, sans-serif" }}
                 />
+                <span style={{ fontSize: 12, color: "#6b7280", fontFamily: "Cairo, Arial, sans-serif", marginRight: 8 }}>خصم مبلغ (د.أ)</span>
+                <input
+                  type="number" min={0} step={0.01}
+                  value={discountAmount || ""}
+                  onChange={e => setDiscountAmount(Math.max(0, parseFloat(e.target.value) || 0))}
+                  placeholder="0.00"
+                  style={{ width: 82, border: "1px solid #d1d5db", borderRadius: 6, padding: "3px 8px", fontSize: 12, textAlign: "center", fontFamily: "Cairo, Arial, sans-serif" }}
+                />
                 <span style={{ fontSize: 12, color: "#6b7280", fontFamily: "Cairo, Arial, sans-serif", marginRight: 8 }}>ضريبة %</span>
                 <input
                   type="number" min={0} max={100} step={0.5}
@@ -1326,10 +1338,16 @@ export default function QadriOldQuotationPage() {
                   style={{ width: 65, border: "1px solid #d1d5db", borderRadius: 6, padding: "3px 8px", fontSize: 12, textAlign: "center", fontFamily: "Cairo, Arial, sans-serif" }}
                 />
               </div>
-              {!hiddenParts.subtotalRows && discountPct > 0 && (
+              {!hiddenParts.subtotalRows && percentDiscountAmt > 0 && (
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "2px 16px", fontSize: 12, color: "#16a34a", fontFamily: "Cairo, Arial, sans-serif" }}>
                   <span>خصم {discountPct}%</span>
-                  <span style={{ fontWeight: 700 }}>− {fmt(discountAmt)} د.أ</span>
+                  <span style={{ fontWeight: 700 }}>− {fmt(percentDiscountAmt)} د.أ</span>
+                </div>
+              )}
+              {!hiddenParts.subtotalRows && cashDiscountAmt > 0 && (
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "2px 16px", fontSize: 12, color: "#16a34a", fontFamily: "Cairo, Arial, sans-serif" }}>
+                  <span>خصم نقدي</span>
+                  <span style={{ fontWeight: 700 }}>− {fmt(cashDiscountAmt)} د.أ</span>
                 </div>
               )}
               {!hiddenParts.subtotalRows && hasTax && (
